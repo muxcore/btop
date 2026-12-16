@@ -1320,11 +1320,12 @@ namespace Mem {
 		auto io_mode = Config::getB("io_mode");
 		auto io_graph_combined = Config::getB("io_graph_combined");
 		auto io_proc_full = Config::getB("io_proc_full");
+		const bool full_io_box = show_disks and io_mode and io_proc_full;
 		const int avail_rows = max(0, height - 2);
 		const int min_disk_h = io_graph_combined ? 1 : 2;
 		int disk_area_h = avail_rows;
-		if (io_mode and disks_width >= 18) {
-			if (io_proc_full or avail_rows < 2 + min_disk_h + 2) {
+		if (io_mode and (full_io_box or disks_width >= 18)) {
+			if (full_io_box or avail_rows < 2 + min_disk_h + 2) {
 				disk_area_h = 0;
 			}
 			else {
@@ -1430,13 +1431,20 @@ namespace Mem {
 				out += Mv::to(y, x + width - 6) + Fx::ub + Theme::c("mem_box") + Symbols::title_left + (io_mode ? Fx::b : "") + Theme::c("hi_fg")
 				+ 'i' + Theme::c("title") + 'o' + Fx::ub + Theme::c("mem_box") + Symbols::title_right;
 				Input::mouse_mappings["i"] = {y, x + width - 5, 1, 2};
+
+				if (full_io_box) {
+					out += Mv::to(y, x + mem_width) + Theme::c("mem_box") + Symbols::h_line
+						+ Mv::to(y + height - 1, x + mem_width) + Theme::c("mem_box") + Symbols::h_line;
+				}
 			}
 
 		}
 
 		//? Mem and swap
 		int cx = 1, cy = 1;
-		string divider = (graph_height > 0 ? Mv::l(2) + Theme::c("mem_box") + Symbols::div_left + Theme::c("div_line") + Symbols::h_line * (mem_width - 1)
+		string divider;
+		if (not full_io_box) {
+		divider = (graph_height > 0 ? Mv::l(2) + Theme::c("mem_box") + Symbols::div_left + Theme::c("div_line") + Symbols::h_line * (mem_width - 1)
 						+ (show_disks ? "" : Theme::c("mem_box")) + Symbols::div_right + Mv::l(mem_width - 1) + Theme::c("main_fg") : "");
 		string up = (graph_height >= 2 ? Mv::l(mem_width - 2) + Mv::u(graph_height - 1) : "");
 		bool big_mem = mem_width > 21;
@@ -1482,6 +1490,7 @@ namespace Mem {
 		}
 		if (graph_height > 0 and cy < height - 2)
 			out += Mv::to(y+1+cy, x+1+cx) + divider;
+		}
 
 		//? Disks
 		if (show_disks) {
@@ -1531,26 +1540,28 @@ namespace Mem {
 				}
 
 				//? Top processes by cumulative & current disk I/O (storage-layer bytes only)
+				const int io_x = full_io_box ? 0 : cx;
+				const int io_w = full_io_box ? (width - 2) : disks_width;
 				const int io_proc_rows = (height - 2) - cy - 1;
-				if (io_proc_rows >= 1 and disks_width >= 18) {
+				if (io_proc_rows >= 1 and io_w >= 18) {
 					const auto& io_sort = Config::getS("io_proc_sorting");
 					const bool io_rev = Config::getB("io_proc_reversed");
 					const string arrow = io_rev ? "▲" : "▼";
 					const int sort_len = static_cast<int>(io_sort.size());
 					const int sort_badge_w = sort_len + 7; // title_left + "< " + sort + arrow + " >" + title_right
 					const int hdr_y = y + 1 + cy;
-					const int hdr_x0 = x + 1 + cx;
+					const int hdr_x0 = x + 1 + io_x;
 
 					//? Divider header row with clickable controls
-					out += Mv::to(hdr_y, x + cx) + Theme::c("div_line") + Symbols::div_left;
+					out += Mv::to(hdr_y, x + io_x) + (full_io_box ? Theme::c("mem_box") : Theme::c("div_line")) + Symbols::div_left + Theme::c("div_line");
 					const string sort_badge = Symbols::title_left
 						+ Theme::c("hi_fg") + Fx::b + '<' + Fx::ub + ' '
 						+ Theme::c("title") + Fx::b + io_sort + arrow + Fx::ub + ' '
 						+ Theme::c("hi_fg") + Fx::b + '>' + Fx::ub
 						+ Theme::c("div_line") + Symbols::title_right;
 
-					if (disks_width >= 36 + sort_len) {
-						const int fill = disks_width - (35 + sort_len);
+					if (io_w >= 36 + sort_len) {
+						const int fill = io_w - (35 + sort_len);
 						const int full_x = hdr_x0 + 1 + 9 + fill;
 						const int rev_x = full_x + 8 + 1;
 						const int sort_x = rev_x + 7 + 1;
@@ -1568,8 +1579,24 @@ namespace Mem {
 						Input::mouse_mappings[","] = {hdr_y, sort_x + 1, 1, 2};
 						Input::mouse_mappings["."] = {hdr_y, sort_x + sort_badge_w - 3, 1, 2};
 					}
-					else if (disks_width >= 19 + sort_len) {
-						const int fill = disks_width - (18 + sort_len);
+					else if (io_w >= 23 + sort_len) {
+						const int fill = io_w - (22 + sort_len);
+						const int full_x = hdr_x0 + 1 + 9 + fill;
+						const int sort_x = full_x + 3 + 1;
+						out += Symbols::h_line
+							+ Symbols::title_left + Theme::c("title") + Fx::b + "io-proc" + Fx::ub + Theme::c("div_line") + Symbols::title_right
+							+ Symbols::h_line * fill
+							+ Symbols::title_left + (io_proc_full ? Fx::b : "") + Theme::c("hi_fg") + 'I' + Fx::ub + Theme::c("div_line") + Symbols::title_right
+							+ Symbols::h_line
+							+ sort_badge
+							+ Symbols::h_line;
+						Input::mouse_mappings["I"] = {hdr_y, full_x, 1, 3};
+						Input::mouse_mappings.erase("S");
+						Input::mouse_mappings[","] = {hdr_y, sort_x + 1, 1, 2};
+						Input::mouse_mappings["."] = {hdr_y, sort_x + sort_badge_w - 3, 1, 2};
+					}
+					else if (io_w >= 19 + sort_len) {
+						const int fill = io_w - (18 + sort_len);
 						const int sort_x = hdr_x0 + 1 + 9 + fill;
 						out += Symbols::h_line
 							+ Symbols::title_left + Theme::c("title") + Fx::b + "io-proc" + Fx::ub + Theme::c("div_line") + Symbols::title_right
@@ -1582,7 +1609,7 @@ namespace Mem {
 						Input::mouse_mappings["."] = {hdr_y, sort_x + sort_badge_w - 3, 1, 2};
 					}
 					else {
-						const int fill = max(0, disks_width - (13 + sort_len));
+						const int fill = max(0, io_w - (13 + sort_len));
 						const int sort_x = hdr_x0 + 1 + 4 + fill;
 						out += Symbols::h_line
 							+ Symbols::title_left + Theme::c("title") + Fx::b + "io" + Fx::ub + Theme::c("div_line") + Symbols::title_right
@@ -1636,13 +1663,29 @@ namespace Mem {
 					});
 
 					const bool speed_sort = (io_sort == "io/s" or io_sort == "r/s" or io_sort == "w/s");
-					const bool show_both = disks_width >= 44;
-					const bool show_pid = show_both ? (disks_width >= 54) : (speed_sort ? (disks_width >= 36) : (disks_width >= 32));
+					const bool show_both = io_w >= 42;
+					const bool show_pid = show_both ? (io_w >= 52) : (speed_sort ? (io_w >= 36) : (io_w >= 32));
 					const int right_w = show_both ? 32 : (speed_sort ? 18 : 14);
-					const int name_w = max(1, disks_width - right_w - (show_pid ? 8 : 0));
+					const int name_w = max(1, io_w - right_w - (show_pid ? 8 : 0));
 					const string read_color = Theme::g("free").at(75);
 					const string write_color = Theme::g("used").at(75);
 					const string zero_color = Theme::c("inactive_fg");
+
+					int list_rows = io_proc_rows;
+					if (full_io_box and list_rows >= 3) {
+						out += Mv::to(y + 1 + cy, x + 1 + io_x) + Theme::c("title") + Fx::b;
+						if (show_pid) out += rjust("Pid:", 7) + ' ';
+						out += ljust("Program:", name_w);
+						if (show_both or not speed_sort) {
+							out += ' ' + rjust("Read", 6) + ' ' + rjust("Write", 6);
+						}
+						if (show_both or speed_sort) {
+							out += ' ' + rjust("R/s", 8) + ' ' + rjust("W/s", 8);
+						}
+						out += Fx::ub;
+						cy++;
+						list_rows--;
+					}
 
 					auto fmt_bytes = [](uint64_t v) -> string {
 						return rjust(v == 0 ? "0B"s : floating_humanizer(v, true), 5);
@@ -1651,8 +1694,8 @@ namespace Mem {
 						return rjust(v == 0 ? "0B/s"s : floating_humanizer(v, true, 0, false, true), 7);
 					};
 
-					for (int r = 0; r < io_proc_rows; ++r) {
-						out += Mv::to(y + 1 + cy + r, x + 1 + cx);
+					for (int r = 0; r < list_rows; ++r) {
+						out += Mv::to(y + 1 + cy + r, x + 1 + io_x);
 						if (static_cast<size_t>(r) < sorted_io.size()) {
 							const auto& p = sorted_io[static_cast<size_t>(r)];
 							const string name_str = ljust(uresize(p.name, static_cast<size_t>(name_w)), name_w);
@@ -1672,13 +1715,13 @@ namespace Mem {
 							}
 						}
 						else if (r == 0 and sorted_io.empty()) {
-							out += zero_color + ljust(uresize("No disk I/O recorded", static_cast<size_t>(disks_width)), disks_width);
+							out += zero_color + ljust(uresize("No disk I/O recorded", static_cast<size_t>(io_w)), io_w);
 						}
 						else {
-							out += string(static_cast<size_t>(disks_width), ' ');
+							out += string(static_cast<size_t>(io_w), ' ');
 						}
 					}
-					cy += io_proc_rows;
+					cy += list_rows;
 				}
 				else {
 					Input::mouse_mappings.erase("I");

@@ -20,7 +20,7 @@ For general usage, themes, and full upstream documentation, see the original rep
 | Key | Action |
 | :--- | :--- |
 | `i` | Toggle IO mode (shows disk graphs + `io-proc`) |
-| `I` | Toggle full-height `io-proc` across the entire `disks` pane |
+| `I` | Expand `io-proc` across the entire `mem` / `disks` box (full width & height, ideal for small monitors) |
 | `,` / `.` (or `<` / `>`) | Previous / next `io-proc` sort mode (`total`, `read`, `write`, `io/s`, `r/s`, `w/s`) |
 | `S` | Reverse `io-proc` sort order |
 
