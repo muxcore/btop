@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified 2026 by Ilija Tatalovic (muxcore): GPU & disk IO per-process sorting/layout keybindings.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -578,11 +579,30 @@ namespace Input {
 
 				if (key == "i") {
 					Config::flip("io_mode");
+					if (Config::getB("io_mode")) no_update = false;
 				}
 				else if (key == "d") {
 					Config::flip("show_disks");
 					no_update = false;
 					Draw::calcSizes();
+				}
+				else if (is_in(key, ",", "<") and Config::getB("show_disks") and Config::getB("io_mode")) {
+					const auto& cur = Config::getS("io_proc_sorting");
+					int cur_i = v_index(Config::io_proc_sort_values, cur);
+					if (--cur_i < 0) cur_i = static_cast<int>(Config::io_proc_sort_values.size()) - 1;
+					Config::set("io_proc_sorting", Config::io_proc_sort_values.at(cur_i));
+				}
+				else if (is_in(key, ".", ">") and Config::getB("show_disks") and Config::getB("io_mode")) {
+					const auto& cur = Config::getS("io_proc_sorting");
+					int cur_i = v_index(Config::io_proc_sort_values, cur);
+					if (std::cmp_greater(++cur_i, Config::io_proc_sort_values.size() - 1)) cur_i = 0;
+					Config::set("io_proc_sorting", Config::io_proc_sort_values.at(cur_i));
+				}
+				else if (key == "S" and Config::getB("show_disks") and Config::getB("io_mode")) {
+					Config::flip("io_proc_reversed");
+				}
+				else if (key == "I" and Config::getB("show_disks") and Config::getB("io_mode")) {
+					Config::flip("io_proc_full");
 				}
 				else keep_going = true;
 
@@ -591,6 +611,26 @@ namespace Input {
 					return;
 				}
 			}
+
+		#ifdef GPU_SUPPORT
+			//? Input actions for gpu box
+			if (Gpu::shown != 0) {
+				bool keep_going = false;
+				if (key == "v") {
+					const auto& cur = Config::getS("gpu_proc_sorting");
+					Config::set("gpu_proc_sorting", cur == "gpu" ? "vram"s : "gpu"s);
+				}
+				else if (key == "R") {
+					Config::flip("gpu_proc_reversed");
+				}
+				else keep_going = true;
+
+				if (not keep_going) {
+					Runner::run("all", true, true);
+					return;
+				}
+			}
+		#endif
 
 			//? Input actions for net box
 			if (Net::shown) {

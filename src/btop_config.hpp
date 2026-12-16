@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified 2026 by Ilija Tatalovic (muxcore): GPU & disk IO per-process sorting options.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -51,8 +52,10 @@ namespace Config {
 #endif
 #ifdef GPU_SUPPORT
 	extern const  vector<string> show_gpu_values;
+	extern const  vector<string> gpu_proc_sort_values;
 #endif
-    extern const vector<string> base_10_bitrate_values;
+	extern const vector<string> base_10_bitrate_values;
+	extern const vector<string> io_proc_sort_values;
 	extern vector<string> current_boxes;
 	extern vector<string> preset_list;
 	extern const vector<string> disable_preset_options;

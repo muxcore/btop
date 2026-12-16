@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified 2026 by Ilija Tatalovic (muxcore): Intel Xe/Battlemage GPU structs and Mem::io_proc_info.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -126,11 +127,13 @@ namespace Gpu {
 
 	extern const array<string, 2> mem_names;
 
-	//* Container for process information // TODO
-	/*struct proc_info {
-    unsigned int pid;
-    unsigned long long mem;
-	};*/
+	//* Container for GPU process information
+	struct proc_info {
+		unsigned int pid = 0;
+		string name;
+		unsigned long long mem = 0; // resident VRAM in bytes
+		double gpu_percent = 0.0;   // 0.0 .. 100.0
+	};
 
 	//* Container for supported Gpu::*::collect() functions
 	struct gpu_info_supported {
@@ -145,7 +148,9 @@ namespace Gpu {
 				 mem_used = true,
 				 pcie_txrx = true,
 				 encoder_utilization = true,
-				 decoder_utilization = true;
+				 decoder_utilization = true,
+				 fan_speed = false,
+				 proc_info = false;
 	};
 
 	//* Per-device container for GPU info
@@ -175,10 +180,12 @@ namespace Gpu {
 		long long encoder_utilization = 0;
 		long long decoder_utilization = 0;
 
+		unsigned int fan_rpm = 0;
+		unsigned int fan_max_rpm = 3000;
+
 		gpu_info_supported supported_functions;
 
-		// vector<proc_info> graphics_processes = {}; // TODO
-		// vector<proc_info> compute_processes = {};
+		vector<proc_info> gpu_processes = {};
 	};
 
 	namespace Nvml {
@@ -188,6 +195,9 @@ namespace Gpu {
 		extern bool shutdown();
 	}
 	namespace Asysfs {
+		extern bool shutdown();
+	}
+	namespace IntelXe {
 		extern bool shutdown();
 	}
 	#ifdef __APPLE__
@@ -287,6 +297,15 @@ namespace Mem {
 		deque<long long> io_activity = {};
 	};
 
+	struct io_proc_info {
+		unsigned int pid = 0;
+		string name;
+		uint64_t read_bytes = 0;  // cumulative storage-layer bytes read
+		uint64_t write_bytes = 0; // cumulative net storage-layer bytes written (write_bytes - cancelled_write_bytes)
+		uint64_t read_speed = 0;  // current storage-layer read speed (bytes/sec)
+		uint64_t write_speed = 0; // current storage-layer write speed (bytes/sec)
+	};
+
 	struct mem_info {
 		std::unordered_map<string, uint64_t> stats =
 			{{"used", 0}, {"available", 0}, {"cached", 0}, {"free", 0},
@@ -296,6 +315,7 @@ namespace Mem {
 			{"swap_total", {}}, {"swap_used", {}}, {"swap_free", {}}};
 		std::unordered_map<string, disk_info> disks;
 		vector<string> disks_order;
+		vector<io_proc_info> io_processes;
 	};
 
 	//?* Get total system memory

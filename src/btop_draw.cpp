@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified 2026 by Ilija Tatalovic (muxcore): GPU fan/process UI and disk IO per-process panel.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -1044,6 +1045,7 @@ namespace Gpu {
 	vector<Draw::Graph> mem_used_graph_vec = {}, mem_util_graph_vec = {};
 	vector<Draw::Meter> gpu_meter_vec = {};
 	vector<Draw::Meter> pwr_meter_vec = {};
+	vector<Draw::Meter> fan_meter_vec = {};
 	vector<Draw::Meter> enc_meter_vec = {};
 	vector<string> box = {};
 
@@ -1062,6 +1064,7 @@ namespace Gpu {
 		auto& mem_util_graph = mem_util_graph_vec[index];
 		auto& gpu_meter = gpu_meter_vec[index];
 		auto& pwr_meter = pwr_meter_vec[index];
+		auto& fan_meter = fan_meter_vec[index];
 		auto& enc_meter = enc_meter_vec[index];
 
 		if (force_redraw) redraw[index] = true;
@@ -1099,6 +1102,8 @@ namespace Gpu {
 				temp_graph = Draw::Graph{6, 1, "temp", gpu.temp, graph_symbol, false, false, gpu.temp_max, -23};
 			if (gpu.supported_functions.pwr_usage)
 				pwr_meter = Draw::Meter{b_width - (gpu.supported_functions.pwr_state and gpu.pwr_state != 32 ? 25 : 12), "cached"};
+			if (gpu.supported_functions.fan_speed)
+				fan_meter = Draw::Meter{b_width - 15, "free"};
 			if (gpu.supported_functions.mem_utilization)
 				mem_util_graph = Draw::Graph{b_width/2 - 1, 2, "free", gpu.mem_utilization_percent, graph_symbol, 0, 0, 100, 4}; // offset so the graph isn't empty at 0-5% utilization
 			if (gpu.supported_functions.mem_used and gpu.supported_functions.mem_total)
@@ -1146,6 +1151,16 @@ namespace Gpu {
 			rows_used++;
 		}
 
+		//? Fan speed meter
+		if (gpu.supported_functions.fan_speed) {
+			const long long fan_pct = gpu.fan_max_rpm > 0
+				? clamp(static_cast<long long>(round(static_cast<double>(gpu.fan_rpm) * 100.0 / static_cast<double>(gpu.fan_max_rpm))), 0ll, 100ll)
+				: 0ll;
+			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "FAN " + fan_meter(fan_pct)
+				+ Theme::g("free").at(fan_pct) + fmt::format("{:>5}", gpu.fan_rpm) + Theme::c("main_fg") + " RPM";
+			rows_used++;
+		}
+
 		//? Encode and Decode meters
 		bool drawnEncDec = gpu.supported_functions.encoder_utilization and gpu.supported_functions.decoder_utilization;
 		if (drawnEncDec) {
@@ -1185,6 +1200,7 @@ namespace Gpu {
 					out += Mv::to(b_y + rows_used, b_x + b_width/2 - 11) + Theme::c("div_line") + Symbols::h_line*(5-clock_speed_string.size())
 						+ Symbols::title_left + Fx::b + Theme::c("title") + clock_speed_string + " MHz" + Fx::ub + Theme::c("div_line") + Symbols::title_right;
 				}
+				rows_used += offset;
 			} else {
 				out += Theme::c("main_fg") + Mv::r(1);
 				if (gpu.supported_functions.mem_total)
@@ -1193,12 +1209,72 @@ namespace Gpu {
 
 				if (gpu.supported_functions.mem_clock)
 					out += "   VRAM clock:" + rjust(to_string(gpu.mem_clock_speed) + " MHz", b_width/2-13);
+				rows_used++;
 			}
 		}
 
-		//? Processes section header
-		//out += Mv::to(b_y+8, b_x) + Theme::c("div_line") + Symbols::div_left + Symbols::h_line + Symbols::title_left + Theme::c("main_fg") + Fx::b + "gpu-proc" + Fx::ub + Theme::c("div_line")
-		//	+ Symbols::title_right + Symbols::h_line*(b_width/2-12) + Symbols::div_down + Symbols::h_line*(b_width/2-2) + Symbols::div_right;
+		//? Top GPU processes section
+		if (gpu.supported_functions.proc_info) {
+			const auto& gpu_sort = Config::getS("gpu_proc_sorting");
+			const bool gpu_rev = Config::getB("gpu_proc_reversed");
+			const string arrow = gpu_rev ? "▲" : "▼";
+			const bool had_vram_split = gpu.supported_functions.mem_total and gpu.supported_functions.mem_used;
+			const int left_fill = max(0, b_width / 2 - 12);
+			const int right_total = max(0, b_width - b_width / 2 - 2);
+			const string right_hdr = (gpu_sort == "vram")
+				? ("GPU%  VRAM" + arrow)
+				: ("GPU%" + arrow + "  VRAM");
+			constexpr int right_hdr_cols = 11;
+			out += Mv::to(b_y + rows_used, b_x) + Theme::c("div_line") + Symbols::div_left + Symbols::h_line
+				+ Symbols::title_left + Theme::c("title") + Fx::b + "gpu-proc" + Fx::ub + Theme::c("div_line") + Symbols::title_right
+				+ Symbols::h_line * left_fill
+				+ (had_vram_split ? Symbols::div_down : Symbols::h_line);
+			if (right_total >= right_hdr_cols + 3) {
+				out += Symbols::h_line * (right_total - right_hdr_cols - 3)
+					+ Symbols::title_left + Theme::c("title") + Fx::b + right_hdr + Fx::ub + Theme::c("div_line") + Symbols::title_right
+					+ Symbols::h_line;
+			} else {
+				out += Symbols::h_line * right_total;
+			}
+			out += Symbols::div_right;
+			rows_used++;
+
+			auto sorted_procs = gpu.gpu_processes;
+			std::ranges::sort(sorted_procs, [&](const Gpu::proc_info& a, const Gpu::proc_info& b) {
+				if (gpu_sort == "vram") {
+					if (a.mem != b.mem) return gpu_rev ? (a.mem < b.mem) : (a.mem > b.mem);
+					if (std::abs(a.gpu_percent - b.gpu_percent) > 0.05) return gpu_rev ? (a.gpu_percent < b.gpu_percent) : (a.gpu_percent > b.gpu_percent);
+				} else {
+					if (std::abs(a.gpu_percent - b.gpu_percent) > 0.05) return gpu_rev ? (a.gpu_percent < b.gpu_percent) : (a.gpu_percent > b.gpu_percent);
+					if (a.mem != b.mem) return gpu_rev ? (a.mem < b.mem) : (a.mem > b.mem);
+				}
+				return a.pid < b.pid;
+			});
+
+			const int inner_w = max(1, b_width - 2);
+			const int name_w = max(1, inner_w - 23);
+			constexpr size_t max_gpu_procs = 4;
+			for (size_t r = 0; r < max_gpu_procs; ++r) {
+				out += Mv::to(b_y + rows_used + static_cast<int>(r), b_x + 1);
+				if (r < sorted_procs.size()) {
+					const auto& p = sorted_procs[r];
+					const string pid_str = fmt::format("{:>7}", p.pid);
+					const string name_str = ljust(uresize(p.name, static_cast<size_t>(name_w)), name_w);
+					const string pct_str = p.gpu_percent >= 99.95 ? "  100%" : fmt::format("{:>5.1f}%", p.gpu_percent);
+					const string mem_str = rjust(floating_humanizer(p.mem, true), 7);
+					const auto pct_color = Theme::g("cpu").at(clamp(static_cast<long long>(round(p.gpu_percent)), 0ll, 100ll));
+					out += Theme::c("proc_misc") + pid_str + ' '
+						+ Theme::c("main_fg") + name_str + ' '
+						+ pct_color + pct_str + ' '
+						+ Theme::c("main_fg") + mem_str;
+				} else if (r == 0 and sorted_procs.empty()) {
+					out += Theme::c("inactive_fg") + ljust("No active GPU processes", inner_w);
+				} else {
+					out += string(static_cast<size_t>(inner_w), ' ');
+				}
+			}
+			rows_used += static_cast<int>(max_gpu_procs);
+		}
 
 		//? PCIe link throughput
 		// Negative RX/TX means that they are manually disabled, not that they are unsupported
@@ -1207,7 +1283,7 @@ namespace Gpu {
 			string rx_string = floating_humanizer(gpu.pcie_rx, 0, 1, 0, 1);
 			out += Mv::to(b_y + height - 3, b_x+2) + Theme::c("div_line")
 				+ Symbols::title_left_down + Theme::c("title") + Fx::b + "TX:" + Fx::ub + Theme::c("div_line") + Symbols::title_right_down + Symbols::h_line*(b_width/2-9-tx_string.size())
-				+ Symbols::title_left_down + Theme::c("title") + Fx::b + tx_string + Fx::ub + Theme::c("div_line") + Symbols::title_right_down + (gpu.supported_functions.mem_total and gpu.supported_functions.mem_used ? Symbols::div_down : Symbols::h_line)
+				+ Symbols::title_left_down + Theme::c("title") + Fx::b + tx_string + Fx::ub + Theme::c("div_line") + Symbols::title_right_down + (gpu.supported_functions.mem_total and gpu.supported_functions.mem_used and not gpu.supported_functions.proc_info ? Symbols::div_down : Symbols::h_line)
 				+ Symbols::title_left_down + Theme::c("title") + Fx::b + "RX:" + Fx::ub + Theme::c("div_line") + Symbols::title_right_down + Symbols::h_line*(b_width/2+b_width%2-9-rx_string.size())
 				+ Symbols::title_left_down + Theme::c("title") + Fx::b + rx_string + Fx::ub + Theme::c("div_line") + Symbols::title_right_down + Symbols::round_right_down;
 		}
@@ -1243,6 +1319,19 @@ namespace Mem {
 		auto show_io_stat = Config::getB("show_io_stat");
 		auto io_mode = Config::getB("io_mode");
 		auto io_graph_combined = Config::getB("io_graph_combined");
+		auto io_proc_full = Config::getB("io_proc_full");
+		const int avail_rows = max(0, height - 2);
+		const int min_disk_h = io_graph_combined ? 1 : 2;
+		int disk_area_h = avail_rows;
+		if (io_mode and disks_width >= 18) {
+			if (io_proc_full or avail_rows < 2 + min_disk_h + 2) {
+				disk_area_h = 0;
+			}
+			else {
+				const int io_proc_h = min(max(5, avail_rows / 2), avail_rows - (2 + min_disk_h));
+				disk_area_h = avail_rows - io_proc_h;
+			}
+		}
 		auto use_graphs = Config::getB("mem_graphs");
 		auto tty_mode = Config::getB("tty_mode");
 		auto& graph_symbol = (tty_mode ? "tty" : Config::getS("graph_symbol_mem"));
@@ -1283,7 +1372,10 @@ namespace Mem {
 					std::unordered_map<string, int> custom_speeds;
 					int half_height = 0;
 					if (io_mode) {
-						disks_io_h = max((int)floor((double)(height - 2 - (disk_ios * 2)) / max(1, disk_ios)), (io_graph_combined ? 1 : 2));
+						const int visible_disks = min(disk_ios, disk_area_h / (2 + min_disk_h));
+						disks_io_h = visible_disks > 0
+							? max((int)floor((double)(disk_area_h - (visible_disks * 2)) / visible_disks), min_disk_h)
+							: min_disk_h;
 						half_height = ceil((double)disks_io_h / 2);
 
 						if (not Config::getS("io_graph_speeds").empty()) {
@@ -1401,7 +1493,7 @@ namespace Mem {
 			if (io_mode) {
 				for (const auto& mount : mem.disks_order) {
 					if (not disks.contains(mount)) continue;
-					if (cy > height - 3) break;
+					if (cy + 2 + disks_io_h > disk_area_h) break;
 					const auto disk = safeVal(disks, mount);
 					if (disk.io_read.empty()) continue;
 					const string total = floating_humanizer(disk.total, not big_disk);
@@ -1437,8 +1529,169 @@ namespace Mem {
 						cy += disks_io_h;
 					}
 				}
+
+				//? Top processes by cumulative & current disk I/O (storage-layer bytes only)
+				const int io_proc_rows = (height - 2) - cy - 1;
+				if (io_proc_rows >= 1 and disks_width >= 18) {
+					const auto& io_sort = Config::getS("io_proc_sorting");
+					const bool io_rev = Config::getB("io_proc_reversed");
+					const string arrow = io_rev ? "▲" : "▼";
+					const int sort_len = static_cast<int>(io_sort.size());
+					const int sort_badge_w = sort_len + 7; // title_left + "< " + sort + arrow + " >" + title_right
+					const int hdr_y = y + 1 + cy;
+					const int hdr_x0 = x + 1 + cx;
+
+					//? Divider header row with clickable controls
+					out += Mv::to(hdr_y, x + cx) + Theme::c("div_line") + Symbols::div_left;
+					const string sort_badge = Symbols::title_left
+						+ Theme::c("hi_fg") + Fx::b + '<' + Fx::ub + ' '
+						+ Theme::c("title") + Fx::b + io_sort + arrow + Fx::ub + ' '
+						+ Theme::c("hi_fg") + Fx::b + '>' + Fx::ub
+						+ Theme::c("div_line") + Symbols::title_right;
+
+					if (disks_width >= 36 + sort_len) {
+						const int fill = disks_width - (35 + sort_len);
+						const int full_x = hdr_x0 + 1 + 9 + fill;
+						const int rev_x = full_x + 8 + 1;
+						const int sort_x = rev_x + 7 + 1;
+						out += Symbols::h_line
+							+ Symbols::title_left + Theme::c("title") + Fx::b + "io-proc" + Fx::ub + Theme::c("div_line") + Symbols::title_right
+							+ Symbols::h_line * fill
+							+ Symbols::title_left + (io_proc_full ? Fx::b : "") + Theme::c("hi_fg") + 'I' + Theme::c("title") + ":full" + Fx::ub + Theme::c("div_line") + Symbols::title_right
+							+ Symbols::h_line
+							+ Symbols::title_left + (io_rev ? Fx::b : "") + Theme::c("hi_fg") + 'S' + Theme::c("title") + ":rev" + Fx::ub + Theme::c("div_line") + Symbols::title_right
+							+ Symbols::h_line
+							+ sort_badge
+							+ Symbols::h_line;
+						Input::mouse_mappings["I"] = {hdr_y, full_x, 1, 8};
+						Input::mouse_mappings["S"] = {hdr_y, rev_x, 1, 7};
+						Input::mouse_mappings[","] = {hdr_y, sort_x + 1, 1, 2};
+						Input::mouse_mappings["."] = {hdr_y, sort_x + sort_badge_w - 3, 1, 2};
+					}
+					else if (disks_width >= 19 + sort_len) {
+						const int fill = disks_width - (18 + sort_len);
+						const int sort_x = hdr_x0 + 1 + 9 + fill;
+						out += Symbols::h_line
+							+ Symbols::title_left + Theme::c("title") + Fx::b + "io-proc" + Fx::ub + Theme::c("div_line") + Symbols::title_right
+							+ Symbols::h_line * fill
+							+ sort_badge
+							+ Symbols::h_line;
+						Input::mouse_mappings.erase("I");
+						Input::mouse_mappings.erase("S");
+						Input::mouse_mappings[","] = {hdr_y, sort_x + 1, 1, 2};
+						Input::mouse_mappings["."] = {hdr_y, sort_x + sort_badge_w - 3, 1, 2};
+					}
+					else {
+						const int fill = max(0, disks_width - (13 + sort_len));
+						const int sort_x = hdr_x0 + 1 + 4 + fill;
+						out += Symbols::h_line
+							+ Symbols::title_left + Theme::c("title") + Fx::b + "io" + Fx::ub + Theme::c("div_line") + Symbols::title_right
+							+ Symbols::h_line * fill
+							+ sort_badge
+							+ Symbols::h_line;
+						Input::mouse_mappings.erase("I");
+						Input::mouse_mappings.erase("S");
+						Input::mouse_mappings[","] = {hdr_y, sort_x + 1, 1, 2};
+						Input::mouse_mappings["."] = {hdr_y, sort_x + sort_badge_w - 3, 1, 2};
+					}
+					out += Theme::c("mem_box") + Fx::ub + Symbols::div_right;
+					cy++;
+
+					auto sorted_io = mem.io_processes;
+					std::ranges::sort(sorted_io, [&](const Mem::io_proc_info& a, const Mem::io_proc_info& b) {
+						auto cmp = [&](uint64_t va, uint64_t vb) {
+							return io_rev ? (va < vb) : (va > vb);
+						};
+						if (io_sort == "read") {
+							if (a.read_bytes != b.read_bytes) return cmp(a.read_bytes, b.read_bytes);
+							if (a.write_bytes != b.write_bytes) return cmp(a.write_bytes, b.write_bytes);
+						}
+						else if (io_sort == "write") {
+							if (a.write_bytes != b.write_bytes) return cmp(a.write_bytes, b.write_bytes);
+							if (a.read_bytes != b.read_bytes) return cmp(a.read_bytes, b.read_bytes);
+						}
+						else if (io_sort == "io/s") {
+							const uint64_t sa = a.read_speed + a.write_speed;
+							const uint64_t sb = b.read_speed + b.write_speed;
+							if (sa != sb) return cmp(sa, sb);
+							const uint64_t ta = a.read_bytes + a.write_bytes;
+							const uint64_t tb = b.read_bytes + b.write_bytes;
+							if (ta != tb) return cmp(ta, tb);
+						}
+						else if (io_sort == "r/s") {
+							if (a.read_speed != b.read_speed) return cmp(a.read_speed, b.read_speed);
+							if (a.read_bytes != b.read_bytes) return cmp(a.read_bytes, b.read_bytes);
+						}
+						else if (io_sort == "w/s") {
+							if (a.write_speed != b.write_speed) return cmp(a.write_speed, b.write_speed);
+							if (a.write_bytes != b.write_bytes) return cmp(a.write_bytes, b.write_bytes);
+						}
+						else {
+							const uint64_t ta = a.read_bytes + a.write_bytes;
+							const uint64_t tb = b.read_bytes + b.write_bytes;
+							if (ta != tb) return cmp(ta, tb);
+							if (a.read_bytes != b.read_bytes) return cmp(a.read_bytes, b.read_bytes);
+						}
+						return a.pid < b.pid;
+					});
+
+					const bool speed_sort = (io_sort == "io/s" or io_sort == "r/s" or io_sort == "w/s");
+					const bool show_both = disks_width >= 44;
+					const bool show_pid = show_both ? (disks_width >= 54) : (speed_sort ? (disks_width >= 36) : (disks_width >= 32));
+					const int right_w = show_both ? 32 : (speed_sort ? 18 : 14);
+					const int name_w = max(1, disks_width - right_w - (show_pid ? 8 : 0));
+					const string read_color = Theme::g("free").at(75);
+					const string write_color = Theme::g("used").at(75);
+					const string zero_color = Theme::c("inactive_fg");
+
+					auto fmt_bytes = [](uint64_t v) -> string {
+						return rjust(v == 0 ? "0B"s : floating_humanizer(v, true), 5);
+					};
+					auto fmt_rate = [](uint64_t v) -> string {
+						return rjust(v == 0 ? "0B/s"s : floating_humanizer(v, true, 0, false, true), 7);
+					};
+
+					for (int r = 0; r < io_proc_rows; ++r) {
+						out += Mv::to(y + 1 + cy + r, x + 1 + cx);
+						if (static_cast<size_t>(r) < sorted_io.size()) {
+							const auto& p = sorted_io[static_cast<size_t>(r)];
+							const string name_str = ljust(uresize(p.name, static_cast<size_t>(name_w)), name_w);
+							if (show_pid) {
+								out += Theme::c("proc_misc") + fmt::format("{:>7}", p.pid) + ' ';
+							}
+							out += Theme::c("main_fg") + name_str;
+							if (show_both or not speed_sort) {
+								out += ' '
+									+ (p.read_bytes > 0 ? read_color : zero_color) + "▲" + fmt_bytes(p.read_bytes) + ' '
+									+ (p.write_bytes > 0 ? write_color : zero_color) + "▼" + fmt_bytes(p.write_bytes);
+							}
+							if (show_both or speed_sort) {
+								out += ' '
+									+ (p.read_speed > 0 ? read_color : zero_color) + "▲" + fmt_rate(p.read_speed) + ' '
+									+ (p.write_speed > 0 ? write_color : zero_color) + "▼" + fmt_rate(p.write_speed);
+							}
+						}
+						else if (r == 0 and sorted_io.empty()) {
+							out += zero_color + ljust(uresize("No disk I/O recorded", static_cast<size_t>(disks_width)), disks_width);
+						}
+						else {
+							out += string(static_cast<size_t>(disks_width), ' ');
+						}
+					}
+					cy += io_proc_rows;
+				}
+				else {
+					Input::mouse_mappings.erase("I");
+					Input::mouse_mappings.erase("S");
+					Input::mouse_mappings.erase(",");
+					Input::mouse_mappings.erase(".");
+				}
 			}
 			else {
+				Input::mouse_mappings.erase("I");
+				Input::mouse_mappings.erase("S");
+				Input::mouse_mappings.erase(",");
+				Input::mouse_mappings.erase(".");
 				for (const auto& mount : mem.disks_order) {
 					if (not disks.contains(mount)) continue;
 					if (cy > height - 3) break;
@@ -2389,6 +2642,7 @@ namespace Draw {
 			mem_used_graph_vec.resize(shown); mem_util_graph_vec.resize(shown);
 			gpu_meter_vec.resize(shown);
 			pwr_meter_vec.resize(shown);
+			fan_meter_vec.resize(shown);
 			enc_meter_vec.resize(shown);
 			redraw.resize(shown);
 			total_height = 0;

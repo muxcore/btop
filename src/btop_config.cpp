@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified 2026 by Ilija Tatalovic (muxcore): GPU & disk IO per-process sorting/layout options.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -61,8 +62,10 @@ const vector<string> Config::freq_modes = { "first", "range", "lowest", "highest
 #endif
 #ifdef GPU_SUPPORT
 const vector<string> Config::show_gpu_values = { "Auto", "On", "Off" };
+const vector<string> Config::gpu_proc_sort_values = { "gpu", "vram" };
 #endif
 const vector<string> Config::base_10_bitrate_values = { "Auto", "True", "False" };
+const vector<string> Config::io_proc_sort_values = { "total", "read", "write", "io/s", "r/s", "w/s" };
 const vector<string> Config::disable_preset_options = { "Off", "Default", "Custom", "All" };
 
 //* Functions and variables for reading and writing the btop config file
@@ -233,6 +236,12 @@ namespace Config {
 		{"io_graph_speeds", 	"#* Set the top speed for the io graphs in MiB/s (100 by default), use format \"mountpoint:speed\" separate disks with whitespace \" \".\n"
 								"#* Example: \"/mnt/media:100 /:20 /boot:1\"."},
 
+		{"io_proc_sorting",		"#* IO processes sorting in io mode, \"total\", \"read\", \"write\", \"io/s\", \"r/s\" or \"w/s\"."},
+
+		{"io_proc_reversed",	"#* Reverse IO processes sorting order in io mode, True or False."},
+
+		{"io_proc_full",		"#* Expand IO processes list to use the full disks pane in io mode, True or False."},
+
 		{"swap_upload_download", "#* Swap the positions of the upload and download speed graphs. When true, upload will be on top."},
 
 		{"net_download", 		"#* Set fixed values for network graphs in Mebibits. Is only used if net_auto is also set to False."},
@@ -263,6 +272,8 @@ namespace Config {
 		{"rsmi_measure_pcie_speeds",
 								"#* Measure PCIe throughput on AMD cards, may impact performance on certain cards."},
 		{"gpu_mirror_graph",	"#* Horizontally mirror the GPU graph."},
+		{"gpu_proc_sorting",	"#* GPU processes sorting, \"gpu\" or \"vram\"."},
+		{"gpu_proc_reversed",	"#* Reverse GPU processes sorting order, True or False."},
 		{"shown_gpus",			"#* Set which GPU vendors to show. Available values are \"nvidia amd intel apple\""},
 		{"custom_gpu_name0",	"#* Custom gpu0 model name, empty string to disable."},
 		{"custom_gpu_name1",	"#* Custom gpu1 model name, empty string to disable."},
@@ -299,6 +310,7 @@ namespace Config {
 		{"disks_filter", ""},
 		{"disks_order", ""},
 		{"io_graph_speeds", ""},
+		{"io_proc_sorting", "total"},
 		{"net_iface", ""},
 		{"base_10_bitrate", "Auto"},
 		{"log_level", "WARNING"},
@@ -313,6 +325,7 @@ namespace Config {
 		{"custom_gpu_name4", ""},
 		{"custom_gpu_name5", ""},
 		{"show_gpu_info", "Auto"},
+		{"gpu_proc_sorting", "gpu"},
 		{"shown_gpus", "nvidia amd intel apple"}
 	#endif
 	};
@@ -355,6 +368,8 @@ namespace Config {
 		{"swap_upload_download", false},
 		{"base_10_sizes", false},
 		{"io_graph_combined", false},
+		{"io_proc_reversed", false},
+		{"io_proc_full", false},
 		{"net_auto", true},
 		{"net_sync", true},
 		{"show_battery", true},
@@ -378,6 +393,7 @@ namespace Config {
 		{"nvml_measure_pcie_speeds", true},
 		{"rsmi_measure_pcie_speeds", true},
 		{"gpu_mirror_graph", true},
+		{"gpu_proc_reversed", false},
 	#endif
 		{"terminal_sync", true},
 		{"save_config_on_exit", true},
@@ -625,7 +641,12 @@ namespace Config {
 	#ifdef GPU_SUPPORT
 		else if (name == "show_gpu_info" and not v_contains(show_gpu_values, value))
 			validError = "Invalid value for show_gpu_info: " + value;
+		else if (name == "gpu_proc_sorting" and not v_contains(gpu_proc_sort_values, value))
+			validError = "Invalid value for gpu_proc_sorting: " + value;
 	#endif
+
+		else if (name == "io_proc_sorting" and not v_contains(io_proc_sort_values, value))
+			validError = "Invalid value for io_proc_sorting: " + value;
 
 		else if (name == "presets" and not presetsValid(value))
 			return false;

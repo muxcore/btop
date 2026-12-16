@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified 2026 by Ilija Tatalovic (muxcore): Intel Xe/Battlemage GPU collector and Linux per-process disk I/O collector.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -34,9 +35,11 @@ tab-size = 4
 
 #include <arpa/inet.h> // for inet_ntop()
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
+#include <sys/ioctl.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -317,6 +320,49 @@ namespace Gpu {
 		uint32_t device_count = 0;
 		vector<device_paths> devices;
 	}
+	//? Intel Xe (xe kernel driver) data collection via sysfs, hwmon, and DRM query ioctl.
+	namespace IntelXe {
+		struct engine_cycles {
+			uint64_t cycles = 0;
+			uint64_t total_cycles = 0;
+			uint32_t capacity = 1;
+		};
+
+		struct client_prev {
+			std::unordered_map<string, engine_cycles> engines;
+		};
+
+		struct device_info {
+			std::filesystem::path device;
+			std::filesystem::path hwmon;
+			std::filesystem::path freq_path;
+			std::filesystem::path idle_residency_path;
+			std::filesystem::path temp_path;
+			std::filesystem::path power_path;       //? direct power in uW (if exposed)
+			std::filesystem::path energy_path;      //? cumulative energy in uJ (fallback for power)
+			std::vector<std::filesystem::path> fan_paths; //? hwmon fan*_input paths (RPM)
+			int drm_fd = -1;                        //? /dev/dri/renderD* fd for VRAM query ioctl
+			uint32_t pci_device_id = 0;
+			string pci_bus_id;                      //? e.g. "0000:0b:00.0" for matching drm-pdev in fdinfo
+			string name;
+			long long temp_max_c = 100;
+			long long pwr_cap_mw = 0;
+			bool has_vram = false;
+
+			//? Previous sample state for delta-based metrics (utilization & energy->power)
+			long long prev_time_us = 0;
+			long long prev_idle_ms = 0;
+			long long prev_energy_uj = 0;
+			std::unordered_map<uint64_t, client_prev> prev_clients;
+		};
+
+		bool initialized = false;
+		bool init();
+		bool shutdown();
+		template <bool is_init> bool collect(gpu_info* gpus_slice);
+		uint32_t device_count = 0;
+		vector<device_info> devices;
+	}
 }
 
 #endif // GPU_SUPPORT
@@ -403,6 +449,7 @@ namespace Shared {
 
 		if (shown_gpus.contains("intel")) {
 			Gpu::Intel::init();
+			Gpu::IntelXe::init();
 		}
 
 		if (not Gpu::gpu_names.empty()) {
@@ -417,9 +464,11 @@ namespace Shared {
 			for (size_t i = 0; i < gpu_b_height_offsets.size(); ++i)
 				gpu_b_height_offsets[i] = gpus[i].supported_functions.gpu_utilization
 					   + gpus[i].supported_functions.pwr_usage
+					   + gpus[i].supported_functions.fan_speed
 					   + (gpus[i].supported_functions.encoder_utilization or gpus[i].supported_functions.decoder_utilization)
 					   + (gpus[i].supported_functions.mem_total or gpus[i].supported_functions.mem_used)
-						* (1 + 2*(gpus[i].supported_functions.mem_total and gpus[i].supported_functions.mem_used) + 2*gpus[i].supported_functions.mem_utilization);
+						* (1 + 2*(gpus[i].supported_functions.mem_total and gpus[i].supported_functions.mem_used) + 2*gpus[i].supported_functions.mem_utilization)
+					   + (gpus[i].supported_functions.proc_info ? 5 : 0);
 		}
 	#endif
 
@@ -2211,6 +2260,631 @@ namespace Gpu {
 		template bool collect<1>(gpu_info*);
 	}
 
+	namespace IntelXe {
+		//? Minimal ABI-stable definitions from <drm/xe_drm.h> so builds work on older kernel headers.
+		struct xe_device_query_abi {
+			uint64_t extensions;
+			uint32_t query;
+			uint32_t size;
+			uint64_t data;
+			uint64_t reserved[2];
+		};
+
+		struct xe_mem_region_abi {
+			uint16_t mem_class;
+			uint16_t instance;
+			uint32_t min_page_size;
+			uint64_t total_size;
+			uint64_t used;
+			uint64_t cpu_visible_size;
+			uint64_t cpu_visible_used;
+			uint64_t reserved[6];
+		};
+
+		struct xe_query_mem_regions_abi {
+			uint32_t num_mem_regions;
+			uint32_t pad;
+		};
+
+		constexpr unsigned long XE_IOCTL_DEVICE_QUERY = _IOWR('d', 0x40 + 0x00, xe_device_query_abi);
+		constexpr uint32_t XE_QUERY_MEM_REGIONS = 1;
+		constexpr uint16_t XE_MEM_REGION_CLASS_VRAM = 1;
+
+		static long long read_ll(const std::filesystem::path& path, long long fallback = 0) {
+			try {
+				return std::stoll(readfile(path, std::to_string(fallback)));
+			} catch (const std::exception&) {
+				return fallback;
+			}
+		}
+
+		static string read_trimmed(const std::filesystem::path& path) {
+			string s = readfile(path, "");
+			while (not s.empty() and (s.back() == '\n' or s.back() == '\r' or s.back() == ' ')) s.pop_back();
+			return s;
+		}
+
+		static bool is_card_node(const string& fname) {
+			if (not fname.starts_with("card") or fname.size() <= 4) return false;
+			return std::ranges::all_of(fname.begin() + 4, fname.end(),
+				[](char c) { return c >= '0' and c <= '9'; });
+		}
+
+		static std::filesystem::path find_hwmon(const std::filesystem::path& device) {
+			const auto hwmon_dir = device / "hwmon";
+			std::error_code ec;
+			if (not std::filesystem::is_directory(hwmon_dir, ec)) return {};
+			for (const auto& h : std::filesystem::directory_iterator(hwmon_dir, ec)) {
+				if (h.is_directory()) return h.path();
+			}
+			return {};
+		}
+
+		//? Find a labeled hwmon sensor input file (e.g. prefix="temp", preferred={"pkg", "gpu"}).
+		static std::filesystem::path find_hwmon_sensor(
+			const std::filesystem::path& hwmon,
+			const string& prefix,
+			const std::vector<string>& preferred_labels,
+			std::filesystem::path* crit_path_out = nullptr
+		) {
+			std::error_code ec;
+			if (hwmon.empty() or not std::filesystem::is_directory(hwmon, ec)) return {};
+
+			std::vector<pair<string, std::filesystem::path>> candidates;
+			for (const auto& entry : std::filesystem::directory_iterator(hwmon, ec)) {
+				const string fname = entry.path().filename().string();
+				if (not fname.starts_with(prefix) or not fname.ends_with("_input")) continue;
+				const string stem = fname.substr(0, fname.size() - 6); //? e.g. "temp2" or "energy1"
+				const string label = read_trimmed(hwmon / (stem + "_label"));
+				candidates.emplace_back(label, entry.path());
+			}
+			if (candidates.empty()) return {};
+			std::ranges::sort(candidates, {}, &pair<string, std::filesystem::path>::second);
+
+			auto pick = [&](const std::filesystem::path& input_path) {
+				if (crit_path_out) {
+					const string fname = input_path.filename().string();
+					const string stem = fname.substr(0, fname.size() - 6);
+					const auto crit = hwmon / (stem + "_crit");
+					if (std::filesystem::exists(crit, ec)) *crit_path_out = crit;
+				}
+				return input_path;
+			};
+
+			for (const auto& wanted : preferred_labels) {
+				for (const auto& [label, path] : candidates) {
+					if (label == wanted) return pick(path);
+				}
+			}
+			return pick(candidates.front().second);
+		}
+
+		//? Open /dev/dri/renderD* (preferred, world-accessible) or /dev/dri/cardN for DRM queries.
+		static int open_drm_node(const std::filesystem::path& card_path) {
+			std::error_code ec;
+			const auto drm_dir = card_path / "device" / "drm";
+			if (std::filesystem::is_directory(drm_dir, ec)) {
+				for (const auto& entry : std::filesystem::directory_iterator(drm_dir, ec)) {
+					const string fname = entry.path().filename().string();
+					if (fname.starts_with("renderD")) {
+						const string dev_path = "/dev/dri/" + fname;
+						int fd = ::open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
+						if (fd < 0) fd = ::open(dev_path.c_str(), O_RDONLY | O_CLOEXEC);
+						if (fd >= 0) return fd;
+					}
+				}
+			}
+			const string card_dev = "/dev/dri/" + card_path.filename().string();
+			int fd = ::open(card_dev.c_str(), O_RDWR | O_CLOEXEC);
+			if (fd < 0) fd = ::open(card_dev.c_str(), O_RDONLY | O_CLOEXEC);
+			return fd;
+		}
+
+		static bool query_vram(int drm_fd, long long& total_out, long long& used_out) {
+			if (drm_fd < 0) return false;
+
+			xe_device_query_abi q{};
+			q.query = XE_QUERY_MEM_REGIONS;
+			if (::ioctl(drm_fd, XE_IOCTL_DEVICE_QUERY, &q) != 0 or q.size < sizeof(xe_query_mem_regions_abi)) {
+				return false;
+			}
+
+			std::vector<uint8_t> buf(q.size, 0);
+			q.data = reinterpret_cast<uintptr_t>(buf.data());
+			if (::ioctl(drm_fd, XE_IOCTL_DEVICE_QUERY, &q) != 0) {
+				return false;
+			}
+
+			xe_query_mem_regions_abi hdr{};
+			std::memcpy(&hdr, buf.data(), sizeof(hdr));
+			const size_t required = sizeof(xe_query_mem_regions_abi)
+				+ static_cast<size_t>(hdr.num_mem_regions) * sizeof(xe_mem_region_abi);
+			if (required > buf.size()) return false;
+
+			uint64_t total = 0;
+			uint64_t used = 0;
+			for (uint32_t i = 0; i < hdr.num_mem_regions; ++i) {
+				xe_mem_region_abi reg{};
+				std::memcpy(&reg, buf.data() + sizeof(xe_query_mem_regions_abi) + i * sizeof(xe_mem_region_abi), sizeof(reg));
+				if (reg.mem_class == XE_MEM_REGION_CLASS_VRAM) {
+					total += reg.total_size;
+					used += reg.used;
+				}
+			}
+			if (total == 0) return false;
+			total_out = static_cast<long long>(total);
+			used_out = static_cast<long long>(used);
+			return true;
+		}
+
+		bool init() {
+			if (initialized) return false;
+			devices.clear();
+
+			const std::filesystem::path drm_root("/sys/class/drm");
+			std::error_code ec;
+			if (not std::filesystem::is_directory(drm_root, ec)) {
+				Logger::debug("Intel Xe: /sys/class/drm not present");
+				return false;
+			}
+
+			std::vector<std::filesystem::path> card_paths;
+			for (const auto& entry : std::filesystem::directory_iterator(drm_root, ec)) {
+				if (is_card_node(entry.path().filename().string())) {
+					card_paths.push_back(entry.path());
+				}
+			}
+			std::ranges::sort(card_paths);
+
+			for (const auto& card_path : card_paths) {
+				const auto device_link = card_path / "device";
+				if (not std::filesystem::exists(device_link, ec)) continue;
+
+				if (read_trimmed(device_link / "vendor") != "0x8086") continue;
+
+				const auto driver_link = std::filesystem::read_symlink(device_link / "driver", ec);
+				if (ec or driver_link.filename().string() != "xe") continue;
+
+				device_info d{};
+				d.device = device_link;
+				const auto canon_dev = std::filesystem::canonical(device_link, ec);
+				if (not ec) d.pci_bus_id = canon_dev.filename().string();
+
+				const string dev_id_str = read_trimmed(device_link / "device");
+				try {
+					d.pci_device_id = static_cast<uint32_t>(std::stoul(dev_id_str, nullptr, 0));
+				} catch (const std::exception&) {
+					d.pci_device_id = 0;
+				}
+
+				char* looked_up = dev_id_str.empty() ? nullptr : get_intel_device_name(dev_id_str.c_str());
+				if (looked_up) {
+					d.name = string(looked_up);
+					free(looked_up);
+				} else {
+					d.name = fmt::format("Intel Xe GPU (8086:{:04x})", d.pci_device_id);
+				}
+
+				const auto gt0 = device_link / "tile0" / "gt0";
+				if (std::filesystem::exists(gt0 / "freq0" / "act_freq", ec)) {
+					d.freq_path = gt0 / "freq0" / "act_freq";
+				} else if (std::filesystem::exists(gt0 / "freq0" / "cur_freq", ec)) {
+					d.freq_path = gt0 / "freq0" / "cur_freq";
+				}
+
+				if (std::filesystem::exists(gt0 / "gtidle" / "idle_residency_ms", ec)) {
+					d.idle_residency_path = gt0 / "gtidle" / "idle_residency_ms";
+				}
+
+				d.hwmon = find_hwmon(device_link);
+				if (not d.hwmon.empty()) {
+					std::filesystem::path crit_path;
+					d.temp_path = find_hwmon_sensor(d.hwmon, "temp", {"pkg", "gpu"}, &crit_path);
+					if (not crit_path.empty()) {
+						const long long crit_c = read_ll(crit_path, 0) / 1000;
+						if (crit_c > 0) d.temp_max_c = crit_c;
+					}
+
+					const auto pwr_avg = d.hwmon / "power1_average";
+					const auto pwr_inst = d.hwmon / "power1_input";
+					if (std::filesystem::exists(pwr_avg, ec)) {
+						d.power_path = pwr_avg;
+					} else if (std::filesystem::exists(pwr_inst, ec)) {
+						d.power_path = pwr_inst;
+					} else {
+						d.energy_path = find_hwmon_sensor(d.hwmon, "energy", {"card", "pkg"});
+					}
+
+					//? Determine max board power (TBP) in mW for proper PWR bar normalization:
+					//? 1. Explicit hwmon power cap/max limits (if non-zero)
+					//? 2. Known Intel discrete Arc TBP table
+					//? 3. Half of power1_crit (xe exposes critical excursion limit at 2x TBP)
+					for (const auto* cap_file : {"power1_cap", "power1_max", "power1_rated_max"}) {
+						const auto p = d.hwmon / cap_file;
+						if (std::filesystem::exists(p, ec)) {
+							const long long cap_mw = read_ll(p, 0) / 1000;
+							if (cap_mw > 0) {
+								d.pwr_cap_mw = cap_mw;
+								break;
+							}
+						}
+					}
+					if (d.pwr_cap_mw == 0) {
+						switch (d.pci_device_id) {
+							case 0xe20b: d.pwr_cap_mw = 190'000; break; //? Intel Arc B580 (190W TBP)
+							case 0xe20c: d.pwr_cap_mw = 150'000; break; //? Intel Arc B570 (150W TBP)
+							case 0xe202: d.pwr_cap_mw = 200'000; break; //? Intel Arc Pro B60
+							case 0xe212: d.pwr_cap_mw = 70'000;  break; //? Intel Arc Pro B50
+							default: break;
+						}
+					}
+					if (d.pwr_cap_mw == 0) {
+						const auto pwr_crit = d.hwmon / "power1_crit";
+						if (std::filesystem::exists(pwr_crit, ec)) {
+							const long long crit_mw = read_ll(pwr_crit, 0) / 1000;
+							if (crit_mw > 0) d.pwr_cap_mw = crit_mw / 2;
+						}
+					}
+
+					for (const auto& entry : std::filesystem::directory_iterator(d.hwmon, ec)) {
+						const string fname = entry.path().filename().string();
+						if (fname.starts_with("fan") and fname.ends_with("_input")) {
+							d.fan_paths.push_back(entry.path());
+						}
+					}
+					std::ranges::sort(d.fan_paths);
+				}
+
+				d.drm_fd = open_drm_node(card_path);
+				if (d.drm_fd >= 0) {
+					long long vram_total = 0, vram_used = 0;
+					if (query_vram(d.drm_fd, vram_total, vram_used)) {
+						d.has_vram = true;
+					} else {
+						::close(d.drm_fd);
+						d.drm_fd = -1;
+					}
+				}
+
+				const bool has_any = not d.idle_residency_path.empty()
+					or not d.freq_path.empty()
+					or not d.temp_path.empty()
+					or not d.power_path.empty()
+					or not d.energy_path.empty()
+					or not d.fan_paths.empty()
+					or d.has_vram;
+				if (not has_any) {
+					Logger::debug("Intel Xe: skipping {} — no readable metrics", device_link.string());
+					continue;
+				}
+
+				devices.push_back(std::move(d));
+			}
+
+			device_count = static_cast<uint32_t>(devices.size());
+			if (device_count == 0) {
+				Logger::debug("Intel Xe: no xe cards found in /sys/class/drm");
+				return false;
+			}
+
+			const size_t offset = Nvml::device_count + Rsmi::device_count + Asysfs::device_count + Intel::device_count;
+			gpus.resize(offset + device_count);
+			gpu_names.resize(offset + device_count);
+			for (uint32_t i = 0; i < device_count; ++i) {
+				gpu_names[offset + i] = devices[i].name;
+			}
+
+			initialized = true;
+			Logger::info("Using Intel Xe backend for {} GPU(s)", device_count);
+			IntelXe::collect<1>(gpus.data() + offset);
+			return true;
+		}
+
+		bool shutdown() {
+			if (not initialized) return false;
+			for (auto& d : devices) {
+				if (d.drm_fd >= 0) {
+					::close(d.drm_fd);
+					d.drm_fd = -1;
+				}
+			}
+			devices.clear();
+			device_count = 0;
+			initialized = false;
+			return true;
+		}
+
+		static unsigned long long parse_drm_mem_bytes(std::string_view val) {
+			while (not val.empty() and (val.front() == ' ' or val.front() == '\t')) val.remove_prefix(1);
+			unsigned long long num = 0;
+			auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), num);
+			if (ec != std::errc{}) return 0;
+			std::string_view unit(ptr, static_cast<size_t>((val.data() + val.size()) - ptr));
+			while (not unit.empty() and (unit.front() == ' ' or unit.front() == '\t')) unit.remove_prefix(1);
+			if (unit.starts_with("KiB")) return num * 1024ULL;
+			if (unit.starts_with("MiB")) return num * 1024ULL * 1024ULL;
+			if (unit.starts_with("GiB")) return num * 1024ULL * 1024ULL * 1024ULL;
+			return num;
+		}
+
+		static uint64_t parse_u64(std::string_view val) {
+			while (not val.empty() and (val.front() == ' ' or val.front() == '\t')) val.remove_prefix(1);
+			uint64_t num = 0;
+			std::from_chars(val.data(), val.data() + val.size(), num);
+			return num;
+		}
+
+		static void collect_processes(gpu_info* gpus_slice) {
+			std::unordered_map<string, uint32_t> pdev_to_idx;
+			for (uint32_t i = 0; i < device_count; ++i) {
+				if (not devices[i].pci_bus_id.empty()) {
+					pdev_to_idx[devices[i].pci_bus_id] = i;
+				}
+			}
+			if (pdev_to_idx.empty()) return;
+
+			struct parsed_client {
+				unsigned int pid = 0;
+				uint64_t client_id = 0;
+				unsigned long long mem_bytes = 0;
+				std::unordered_map<string, engine_cycles> engines;
+			};
+
+			//? Per-device map of client_id -> parsed_client (deduplicates dup'd fds)
+			std::vector<std::unordered_map<uint64_t, parsed_client>> cur_clients(device_count);
+			const unsigned int self_pid = static_cast<unsigned int>(::getpid());
+
+			std::error_code ec;
+			for (const auto& pid_entry : std::filesystem::directory_iterator(Shared::procPath, ec)) {
+				const string pid_str = pid_entry.path().filename().string();
+				if (pid_str.empty() or not std::ranges::all_of(pid_str, [](char c) { return c >= '0' and c <= '9'; })) {
+					continue;
+				}
+				unsigned int pid = 0;
+				auto [p_end, p_ec] = std::from_chars(pid_str.data(), pid_str.data() + pid_str.size(), pid);
+				if (p_ec != std::errc{} or pid == self_pid) continue;
+
+				const auto fd_dir = pid_entry.path() / "fd";
+				std::error_code fd_ec;
+				if (not std::filesystem::is_directory(fd_dir, fd_ec)) continue;
+
+				for (const auto& fd_entry : std::filesystem::directory_iterator(fd_dir, fd_ec)) {
+					std::error_code lnk_ec;
+					const auto target = std::filesystem::read_symlink(fd_entry.path(), lnk_ec);
+					if (lnk_ec) continue;
+					const string target_str = target.string();
+					if (not target_str.starts_with("/dev/dri/")) continue;
+
+					const auto fdinfo_path = pid_entry.path() / "fdinfo" / fd_entry.path().filename();
+					std::ifstream f(fdinfo_path);
+					if (not f.is_open()) continue;
+
+					bool is_xe = false;
+					int dev_idx = -1;
+					bool has_client_id = false;
+					uint64_t client_id = 0;
+					unsigned long long resident_vram = 0;
+					unsigned long long total_vram = 0;
+					std::unordered_map<string, engine_cycles> engines;
+
+					string line;
+					while (std::getline(f, line)) {
+						if (not line.starts_with("drm-")) continue;
+						const auto colon = line.find(':');
+						if (colon == string::npos) continue;
+						std::string_view key(line.data(), colon);
+						std::string_view val(line.data() + colon + 1, line.size() - colon - 1);
+						while (not val.empty() and (val.front() == ' ' or val.front() == '\t')) val.remove_prefix(1);
+						while (not val.empty() and (val.back() == ' ' or val.back() == '\r' or val.back() == '\n')) val.remove_suffix(1);
+
+						if (key == "drm-driver") {
+							is_xe = (val == "xe");
+							if (not is_xe) break;
+						} else if (key == "drm-pdev") {
+							auto it = pdev_to_idx.find(string(val));
+							if (it == pdev_to_idx.end()) break;
+							dev_idx = static_cast<int>(it->second);
+						} else if (key == "drm-client-id") {
+							client_id = parse_u64(val);
+							has_client_id = true;
+						} else if (key == "drm-resident-vram0") {
+							resident_vram = parse_drm_mem_bytes(val);
+						} else if (key == "drm-total-vram0") {
+							total_vram = parse_drm_mem_bytes(val);
+						} else if (key.starts_with("drm-cycles-")) {
+							engines[string(key.substr(11))].cycles = parse_u64(val);
+						} else if (key.starts_with("drm-total-cycles-")) {
+							engines[string(key.substr(17))].total_cycles = parse_u64(val);
+						} else if (key.starts_with("drm-engine-capacity-")) {
+							engines[string(key.substr(20))].capacity = static_cast<uint32_t>(std::max<uint64_t>(1, parse_u64(val)));
+						}
+					}
+
+					if (not is_xe or dev_idx < 0 or not has_client_id) continue;
+					auto& cmap = cur_clients[static_cast<size_t>(dev_idx)];
+					if (cmap.contains(client_id)) continue;
+
+					parsed_client pc{};
+					pc.pid = pid;
+					pc.client_id = client_id;
+					pc.mem_bytes = resident_vram > 0 ? resident_vram : total_vram;
+					pc.engines = std::move(engines);
+					cmap.emplace(client_id, std::move(pc));
+				}
+			}
+
+			for (uint32_t i = 0; i < device_count; ++i) {
+				device_info& d = devices[i];
+				gpu_info& gpu = gpus_slice[i];
+				std::unordered_map<unsigned int, Gpu::proc_info> by_pid;
+				std::unordered_map<uint64_t, client_prev> next_prev;
+
+				for (const auto& [cid, pc] : cur_clients[i]) {
+					double client_pct = 0.0;
+					auto prev_it = d.prev_clients.find(cid);
+					if (prev_it != d.prev_clients.end()) {
+						for (const auto& [eng_name, cur_eng] : pc.engines) {
+							auto pe = prev_it->second.engines.find(eng_name);
+							if (pe == prev_it->second.engines.end()) continue;
+							if (cur_eng.total_cycles > pe->second.total_cycles and cur_eng.cycles >= pe->second.cycles) {
+								const double dc = static_cast<double>(cur_eng.cycles - pe->second.cycles);
+								const double dt = static_cast<double>(cur_eng.total_cycles - pe->second.total_cycles)
+									* static_cast<double>(std::max(1U, cur_eng.capacity));
+								client_pct = std::max(client_pct, std::clamp(100.0 * dc / dt, 0.0, 100.0));
+							}
+						}
+					}
+					next_prev[cid].engines = pc.engines;
+
+					auto& entry = by_pid[pc.pid];
+					if (entry.pid == 0) {
+						entry.pid = pc.pid;
+						entry.name = read_trimmed(Shared::procPath / std::to_string(pc.pid) / "comm");
+						if (entry.name.empty()) entry.name = std::to_string(pc.pid);
+					}
+					entry.mem += pc.mem_bytes;
+					entry.gpu_percent = std::clamp(entry.gpu_percent + client_pct, 0.0, 100.0);
+				}
+
+				d.prev_clients = std::move(next_prev);
+
+				gpu.gpu_processes.clear();
+				gpu.gpu_processes.reserve(by_pid.size());
+				for (auto& [pid, pinfo] : by_pid) {
+					gpu.gpu_processes.push_back(std::move(pinfo));
+				}
+
+				std::ranges::sort(gpu.gpu_processes, [](const Gpu::proc_info& a, const Gpu::proc_info& b) {
+					if (std::abs(a.gpu_percent - b.gpu_percent) > 0.05) return a.gpu_percent > b.gpu_percent;
+					if (a.mem != b.mem) return a.mem > b.mem;
+					return a.pid < b.pid;
+				});
+			}
+		}
+
+		template <bool is_init> bool collect(gpu_info* gpus_slice) {
+			if (not initialized) return false;
+
+			const long long now_us = get_monotonicTimeUSec();
+
+			for (uint32_t i = 0; i < device_count; ++i) {
+				gpu_info& gpu = gpus_slice[i];
+				device_info& d = devices[i];
+				const bool has_pwr = not d.power_path.empty() or not d.energy_path.empty();
+
+				if constexpr (is_init) {
+					gpu.supported_functions = {
+						.gpu_utilization = not d.idle_residency_path.empty(),
+						.mem_utilization = false,
+						.gpu_clock = not d.freq_path.empty(),
+						.mem_clock = false,
+						.pwr_usage = has_pwr,
+						.pwr_state = false,
+						.temp_info = not d.temp_path.empty(),
+						.mem_total = d.has_vram,
+						.mem_used = d.has_vram,
+						.pcie_txrx = false,
+						.encoder_utilization = false,
+						.decoder_utilization = false,
+						.fan_speed = not d.fan_paths.empty(),
+						.proc_info = not d.pci_bus_id.empty(),
+					};
+					gpu.temp_max = d.temp_max_c;
+					gpu.pwr_max_usage = d.pwr_cap_mw;
+					if (d.pwr_cap_mw > 0) gpu_pwr_total_max += d.pwr_cap_mw;
+
+					d.prev_time_us = now_us;
+					if (not d.idle_residency_path.empty()) {
+						d.prev_idle_ms = read_ll(d.idle_residency_path);
+						gpu.gpu_percent.at("gpu-totals").push_back(0);
+					}
+					if (not d.energy_path.empty()) {
+						d.prev_energy_uj = read_ll(d.energy_path);
+						gpu.pwr_usage = 0;
+						gpu.gpu_percent.at("gpu-pwr-totals").push_back(0);
+					} else if (not d.power_path.empty()) {
+						gpu.pwr_usage = read_ll(d.power_path) / 1000;
+						gpu.pwr_max_usage = std::max(gpu.pwr_max_usage, gpu.pwr_usage);
+						const long long pct = gpu.pwr_max_usage > 0
+							? std::clamp((long long)std::round((double)gpu.pwr_usage * 100.0 / (double)gpu.pwr_max_usage), 0LL, 100LL)
+							: 0LL;
+						gpu.gpu_percent.at("gpu-pwr-totals").push_back(pct);
+					}
+				} else {
+					const double dt_ms = (double)(now_us - d.prev_time_us) / 1000.0;
+
+					if (not d.idle_residency_path.empty()) {
+						const long long cur_idle_ms = read_ll(d.idle_residency_path, d.prev_idle_ms);
+						long long busy = gpu.gpu_percent.at("gpu-totals").empty() ? 0LL : gpu.gpu_percent.at("gpu-totals").back();
+						if (dt_ms > 0.0 and cur_idle_ms >= d.prev_idle_ms) {
+							const double idle_ratio = (double)(cur_idle_ms - d.prev_idle_ms) / dt_ms;
+							busy = std::clamp((long long)std::round((1.0 - idle_ratio) * 100.0), 0LL, 100LL);
+						}
+						d.prev_idle_ms = cur_idle_ms;
+						gpu.gpu_percent.at("gpu-totals").push_back(busy);
+					}
+
+					if (not d.power_path.empty()) {
+						gpu.pwr_usage = read_ll(d.power_path) / 1000;
+					} else if (not d.energy_path.empty()) {
+						const long long cur_energy_uj = read_ll(d.energy_path, d.prev_energy_uj);
+						if (dt_ms > 0.0 and cur_energy_uj >= d.prev_energy_uj) {
+							gpu.pwr_usage = (long long)std::round((double)(cur_energy_uj - d.prev_energy_uj) / dt_ms);
+						}
+						d.prev_energy_uj = cur_energy_uj;
+					}
+					if (has_pwr) {
+						gpu.pwr_max_usage = std::max(gpu.pwr_max_usage, gpu.pwr_usage);
+						const long long pct = gpu.pwr_max_usage > 0
+							? std::clamp((long long)std::round((double)gpu.pwr_usage * 100.0 / (double)gpu.pwr_max_usage), 0LL, 100LL)
+							: 0LL;
+						gpu.gpu_percent.at("gpu-pwr-totals").push_back(pct);
+					}
+
+					d.prev_time_us = now_us;
+				}
+
+				if (not d.freq_path.empty()) {
+					gpu.gpu_clock_speed = static_cast<unsigned int>(std::max(0LL, read_ll(d.freq_path)));
+				}
+
+				if (not d.temp_path.empty()) {
+					gpu.temp.push_back(read_ll(d.temp_path) / 1000);
+				}
+
+				if (not d.fan_paths.empty()) {
+					unsigned int max_rpm = 0;
+					for (const auto& fp : d.fan_paths) {
+						const long long rpm = read_ll(fp, 0);
+						if (rpm > 0) max_rpm = std::max(max_rpm, static_cast<unsigned int>(rpm));
+					}
+					gpu.fan_rpm = max_rpm;
+					gpu.fan_max_rpm = std::max(gpu.fan_max_rpm, gpu.fan_rpm);
+				}
+
+				if (d.has_vram) {
+					long long vram_total = 0, vram_used = 0;
+					if (query_vram(d.drm_fd, vram_total, vram_used)) {
+						gpu.mem_total = vram_total;
+						gpu.mem_used = vram_used;
+					}
+					if (gpu.mem_total > 0) {
+						gpu.gpu_percent.at("gpu-vram-totals").push_back(
+							std::clamp((long long)std::round((double)gpu.mem_used * 100.0 / (double)gpu.mem_total), 0LL, 100LL));
+					} else if constexpr (is_init) {
+						gpu.gpu_percent.at("gpu-vram-totals").push_back(0);
+					}
+				}
+			}
+
+			collect_processes(gpus_slice);
+			return true;
+		}
+
+		template bool collect<0>(gpu_info*);
+		template bool collect<1>(gpu_info*);
+	}
+
 	//? Collect data from GPU-specific libraries
 	auto collect(bool no_update) -> vector<gpu_info>& {
 		if (Runner::stopping or (no_update and not gpus.empty())) return gpus;
@@ -2222,6 +2896,7 @@ namespace Gpu {
 		Rsmi::collect<0>(gpus.data() + Nvml::device_count); // size = Rsmi::device_count
 		Asysfs::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count); // size = Asysfs::device_count
 		Intel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count); // size = Intel::device_count
+		IntelXe::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count + Intel::device_count); // size = IntelXe::device_count
 
 		//* Calculate average usage
 		long long avg = 0;
@@ -2328,6 +3003,114 @@ namespace Mem {
 			throw std::runtime_error("Could not get total memory size from /proc/meminfo");
 
 		return totalMem;
+	}
+
+	struct io_proc_prev {
+		uint64_t read_bytes = 0;
+		uint64_t write_bytes = 0;
+	};
+	static std::unordered_map<unsigned int, io_proc_prev> io_prev_map;
+	static uint64_t io_prev_time_ms = 0;
+
+	static void reset_io_processes(vector<io_proc_info>& out) {
+		out.clear();
+		io_prev_map.clear();
+		io_prev_time_ms = 0;
+	}
+
+	static void collect_io_processes(vector<io_proc_info>& out) {
+		out.clear();
+		const uint64_t now_ms = time_ms();
+		const double dt_sec = (io_prev_time_ms > 0 and now_ms > io_prev_time_ms)
+			? static_cast<double>(now_ms - io_prev_time_ms) / 1000.0
+			: 0.0;
+		std::unordered_map<unsigned int, io_proc_prev> next_prev;
+
+		std::error_code ec;
+		for (const auto& entry : fs::directory_iterator(Shared::procPath, ec)) {
+			if (ec) break;
+			if (not entry.is_directory(ec)) continue;
+
+			const string pid_str = entry.path().filename().string();
+			unsigned int pid = 0;
+			const auto [ptr, res] = std::from_chars(pid_str.data(), pid_str.data() + pid_str.size(), pid);
+			if (res != std::errc{} or ptr != pid_str.data() + pid_str.size() or pid == 0) continue;
+
+			const string io_path = (entry.path() / "io").string();
+			const int fd = ::open(io_path.c_str(), O_RDONLY | O_CLOEXEC);
+			if (fd < 0) continue;
+
+			char buf[512];
+			const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+			::close(fd);
+			if (n <= 0) continue;
+			buf[n] = '\0';
+
+			uint64_t read_bytes = 0;
+			uint64_t write_bytes = 0;
+			uint64_t cancelled_write_bytes = 0;
+
+			std::string_view sv(buf, static_cast<size_t>(n));
+			while (not sv.empty()) {
+				const size_t nl = sv.find('\n');
+				const std::string_view line = (nl == std::string_view::npos) ? sv : sv.substr(0, nl);
+				if (nl == std::string_view::npos) sv = {};
+				else sv.remove_prefix(nl + 1);
+
+				auto parse_val = [](std::string_view s) -> uint64_t {
+					while (not s.empty() and (s.front() == ' ' or s.front() == '\t')) s.remove_prefix(1);
+					uint64_t v = 0;
+					std::from_chars(s.data(), s.data() + s.size(), v);
+					return v;
+				};
+
+				if (line.starts_with("read_bytes:")) {
+					read_bytes = parse_val(line.substr(11));
+				}
+				else if (line.starts_with("write_bytes:")) {
+					write_bytes = parse_val(line.substr(12));
+				}
+				else if (line.starts_with("cancelled_write_bytes:")) {
+					cancelled_write_bytes = parse_val(line.substr(22));
+				}
+			}
+
+			const uint64_t net_write = (write_bytes > cancelled_write_bytes) ? (write_bytes - cancelled_write_bytes) : 0;
+			if (read_bytes == 0 and net_write == 0) continue;
+
+			next_prev.emplace(pid, io_proc_prev{read_bytes, net_write});
+
+			uint64_t read_speed = 0;
+			uint64_t write_speed = 0;
+			if (dt_sec > 0.0) {
+				if (const auto it = io_prev_map.find(pid); it != io_prev_map.end()) {
+					const uint64_t dr = (read_bytes >= it->second.read_bytes) ? (read_bytes - it->second.read_bytes) : 0;
+					const uint64_t dw = (net_write >= it->second.write_bytes) ? (net_write - it->second.write_bytes) : 0;
+					read_speed = static_cast<uint64_t>(std::llround(static_cast<double>(dr) / dt_sec));
+					write_speed = static_cast<uint64_t>(std::llround(static_cast<double>(dw) / dt_sec));
+				}
+			}
+
+			string name;
+			const string comm_path = (entry.path() / "comm").string();
+			const int cfd = ::open(comm_path.c_str(), O_RDONLY | O_CLOEXEC);
+			if (cfd >= 0) {
+				char nbuf[64];
+				const ssize_t cn = ::read(cfd, nbuf, sizeof(nbuf) - 1);
+				::close(cfd);
+				if (cn > 0) {
+					size_t len = static_cast<size_t>(cn);
+					while (len > 0 and (nbuf[len - 1] == '\n' or nbuf[len - 1] == '\r')) --len;
+					name.assign(nbuf, len);
+				}
+			}
+			if (name.empty()) name = pid_str;
+
+			out.push_back(io_proc_info{pid, std::move(name), read_bytes, net_write, read_speed, write_speed});
+		}
+
+		io_prev_map = std::move(next_prev);
+		io_prev_time_ms = now_ms;
 	}
 
 	auto collect(bool no_update) -> mem_info& {
@@ -2754,6 +3537,12 @@ namespace Mem {
 			catch (const std::exception& e) {
 				Logger::warning("Error in Mem::collect() : {}", e.what());
 			}
+		}
+
+		if (show_disks and Config::getB("io_mode")) {
+			collect_io_processes(mem.io_processes);
+		} else {
+			reset_io_processes(mem.io_processes);
 		}
 
 		return mem;
